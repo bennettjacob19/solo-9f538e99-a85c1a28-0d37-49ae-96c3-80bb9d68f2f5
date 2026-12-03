@@ -87,3 +87,22 @@ td.msg { white-space: pre-wrap; word-break: break-word; }
 .pager { display: flex; gap: 12px; align-items: center; margin-top: 10px; color: var(--muted); }
 .pager a { color: var(--accent); text-decoration: none; }
 pre { background: #0c1218; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; overflow-x: auto; font-family: var(--mono); font-size: 12px; }
+
+/* ------------------------------------------------------- write queue panel */
+.q-overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin: 4px 0 14px; }
+.q-main, .q-er { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.q-count { display: flex; align-items: baseline; gap: 8px; }
+.q-num { font-size: 26px; font-weight: 700; font-family: var(--mono); color: #9fd0ff; }
+.q-count.er .q-num { color: #ffb3b1; }
+.q-cap { color: var(--muted); font-size: 12px; }
+.q-sub { color: var(--muted); font-size: 12px; margin-top: 8px; }
+.q-sub b { color: var(--fg); font-family: var(--mono); }
+.qbar { height: 10px; border-radius: 999px; background: #0c1218; border: 1px solid var(--line); overflow: hidden; margin: 8px 0 2px; }
+.qbar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #1d5f96, #4aa8ff); transition: width .35s ease; }
+.q-er .qbar-fill, .q-er .qbar > .qbar-fill { background: linear-gradient(90deg, #7d3b3a, #d9534f); }
+.queue-config { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: end; margin: 4px 0 18px; padding: 12px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; }
+.queue-config label { min-width: 132px; }
+.queue-config input { width: 100%; }
+.queue-config button { margin-bottom: 1px; }
+#q-returns-body .badge { white-space: nowrap; }
+#q-returns-body td { font-size: 12.5px; }

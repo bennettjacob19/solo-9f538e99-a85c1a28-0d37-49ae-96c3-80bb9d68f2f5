@@ -65,6 +65,14 @@ class SlimController:
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self.fault_hook = None
+        # Verification/demo hook: extra seconds to keep the write queue parked
+        # inside catch-up (after suspend_writes) so queue timeout/rate behaviour
+        # can be observed against a real maintenance stop.  LOGOPS_CATCHUP_HOLD_SECONDS
+        # is the process-level knob; tests may set the attribute directly.
+        try:
+            self.catchup_hold_seconds = max(0.0, float(os.environ.get("LOGOPS_CATCHUP_HOLD_SECONDS", "0") or 0))
+        except ValueError:
+            self.catchup_hold_seconds = 0.0
 
         self._pause_requested = threading.Event()
         self._continue_ev = threading.Event()
@@ -354,8 +362,13 @@ class SlimController:
         self._write_journal(phase="catchup", resume_hint="正在暂停写入并补齐快照之后的增量。")
         t0 = time.monotonic()
         # Appends already queued are committed first; new appends wait in the
-        # queue and are released by _swap()'s finally block.
+        # batch queue behind the pause barrier and are released by _swap()'s
+        # finally block.
         self.store.suspend_writes(timeout=30.0)
+        if self.catchup_hold_seconds > 0:
+            # Deliberate hold for queue behaviour verification; the writer stays
+            # parked and the queue's timeout reaper keeps running.
+            time.sleep(self.catchup_hold_seconds)
         with contextlib.closing(connect(self.store.active_path, readonly=True)) as src, contextlib.closing(
             connect(self.next_path)
         ) as dst:

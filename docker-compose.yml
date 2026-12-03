@@ -9,6 +9,20 @@ services:
       LOGOPS_DATA_DIR: /data
       LOGOPS_SEED_DB: /opt/logops/seed/logs.db
       LOGOPS_PORT: "8080"
+      # 写入队列：表单与 POST /api/logs 共用。
+      # 待写总条数上限（按日志条数计）与 ERROR 预留条数；也可在运维页运行时改。
+      LOGOPS_QUEUE_MAX_PENDING: "20000"
+      LOGOPS_QUEUE_ERROR_RESERVED: "2000"
+      # 批次开写前的排队超时 / 开写后等确认的超时（秒）。
+      LOGOPS_QUEUE_TIMEOUT: "30"
+      LOGOPS_WRITE_TIMEOUT: "20"
+      # 批次开写速率闸门（批/秒，令牌桶）；0 关闭限流。
+      LOGOPS_WRITE_RATE_PER_SEC: "0"
+      LOGOPS_WRITE_RATE_BURST: "1"
+      # 演示/自检钩子：把瘦身 catch-up 的真实停写窗口延长 N 秒（默认 0）。
+      LOGOPS_CATCHUP_HOLD_SECONDS: "0"
+      # 演示/自检钩子：每批开写后额外延迟 N 毫秒，用于复现“开写后超时=结果未知”。
+      LOGOPS_WRITE_DELAY_MS: "0"
     volumes:
       # Named volume: the slimmed DB, WAL and journals survive `docker compose down`.
       - logops-data:/data

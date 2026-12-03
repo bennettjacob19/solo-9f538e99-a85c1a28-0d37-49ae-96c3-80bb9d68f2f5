@@ -1,7 +1,37 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="banner error">写入未确认：{{ error }}</div>
-<p>这条日志可能已提交，也可能没有。请用同一个 <span class="mono">request_id</span> 重发，服务端会去重：</p>
-<pre>{"records":[{"request_id":"{{ record.request_id }}","level":"{{ record.level }}","message":"{{ record.message }}"}]}</pre>
-<p><a href="{{ url_for('index') }}">返回</a></p>
+{% if reason %}
+  <div class="banner error">
+    <strong>批次被退回（{{ reason_label or reason|reason_label }}）。</strong>
+    {{ error }}
+    {% if reason in ('queue_timeout', 'rate_limited', 'queue_full') %}
+      本批记录<strong>没有写入数据库</strong>，已占用的排队名额立即释放；恢复后也不会补执行，请直接用同一 request_id 重试。
+    {% elif reason == 'write_unknown' %}
+      写入可能已经提交，也可能没有；请用同一个 <span class="mono">request_id</span> 重发，服务端会按 request_id 去重。
+    {% endif %}
+  </div>
+{% else %}
+  <div class="banner error">写入未确认：{{ error }}</div>
+  <p>这条日志可能已提交，也可能没有。请用同一个 <span class="mono">request_id</span> 重发，服务端会去重：</p>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head"><h2>重试这条追加</h2><span class="badge phase-failed">{{ reason_label or '写入失败' }}</span></div>
+  <form class="append" method="post" action="{{ url_for('append_log') }}">
+    <input name="request_id" value="{{ record.request_id }}" placeholder="request_id（留空自动生成；用于去重）">
+    <select name="level">
+      {% for lv in levels %}<option value="{{ lv }}" {% if lv == record.level %}selected{% endif %}>{{ lv }}</option>{% endfor %}
+    </select>
+    <input name="source" value="{{ record.source }}" placeholder="来源">
+    <input name="message" value="{{ record.message }}" placeholder="日志内容" required>
+    <button class="primary" type="submit">用相同 request_id 重新提交</button>
+  </form>
+  <p class="muted small">表单与 <span class="mono">POST /api/logs</span> 共用同一待写队列；全 ERROR 批次可走 ERROR 预留名额，混合级别按普通批次排队。</p>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>API 重试示例</h2></div>
+  <pre>curl -X POST {{ request.host_url }}api/logs -H 'Content-Type: application/json' -d '{"records":[{"request_id":"{{ record.request_id }}","level":"{{ record.level }}","message":{{ record.message|tojson }}]}'}</pre>
+  <p><a href="{{ url_for('index') }}">返回运维页查看待写条数与退回原因</a></p>
+</section>
 {% endblock %}

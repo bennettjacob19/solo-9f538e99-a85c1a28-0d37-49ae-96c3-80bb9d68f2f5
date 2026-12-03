@@ -115,6 +115,87 @@
   </table>
 </section>
 
+<section class="panel" id="queue-panel">
+  <div class="panel-head">
+    <h2>写入队列 · 停写保护</h2>
+    <span class="badge phase-done" id="q-paused-badge">写入队列运行中</span>
+  </div>
+  <p class="muted small">
+    追加表单与 <span class="mono">POST /api/logs</span> 共用同一个 FIFO 批次队列。瘦身换库的短暂停写期间，
+    已排入的批次留在队列里按原先后顺序写入，整批 COMMIT 后才报成功，并按 request_id 去重。
+    待写总条数上限、ERROR 预留条数、排队/确认超时与限流均可在下方运行时调整（启动时也可用 <span class="mono">LOGOPS_QUEUE_*</span> 环境变量配置）。
+  </p>
+
+  <div class="q-overview">
+    <div class="q-main">
+      <div class="q-count"><span class="q-num" id="q-pending-entries">{{ queue.pending_entries or 0 }}</span><span class="q-cap">/ {{ queue.max_pending or 0 }} 条待写</span></div>
+      <div class="qbar"><div class="qbar-fill" id="q-bar-fill" style="width: {{ (100 * (queue.pending_entries or 0) / queue.max_pending) if queue.max_pending else 0 }}%"></div></div>
+      <div class="q-sub">待写批次 <b id="q-pending-batches">{{ queue.pending_batches or 0 }}</b> · 写入中 <b id="q-writing">{{ queue.writing_entries or 0 }}</b> 条 / <span id="q-writing-batches">{{ queue.writing_batches or 0 }}</span> 批</div>
+    </div>
+    <div class="q-er">
+      <div class="q-count er"><span class="q-num" id="q-error-entries">{{ queue.error_pending_entries or 0 }}</span><span class="q-cap">/ ERROR 预留 {{ queue.error_reserved or 0 }} 条</span></div>
+      <div class="q-sub">队列中全 ERROR 批次 <b id="q-error-batches">{{ queue.error_pending_batches or 0 }}</b> 批；只要没有全 ERROR 批次在队，一批不超过预留条数的全 ERROR 日志必可排入（混合级别算普通批次）。</div>
+    </div>
+  </div>
+
+  <dl class="metrics">
+    <div><dt>排队超时退回</dt><dd id="q-c-timeout">{{ queue.counts.returned_timeout or 0 }}</dd></div>
+    <div><dt>限流退回</dt><dd id="q-c-rate">{{ queue.counts.returned_rate or 0 }}</dd></div>
+    <div><dt>满队拒绝</dt><dd id="q-c-full">{{ queue.counts.queue_full or 0 }}</dd></div>
+    <div><dt>开写后结果未知</dt><dd id="q-c-unknown">{{ queue.counts.write_unknown or 0 }}</dd></div>
+    <div><dt>已提交批次</dt><dd id="q-c-ok">{{ queue.counts.succeeded_batches or 0 }}</dd></div>
+    <div><dt>限流速率</dt><dd id="q-rate-cfg">{{ queue.config.rate_per_sec if queue.config else 0 }} 批/秒{{ '' if queue.limiter and queue.limiter.enabled else '（关）' }}</dd></div>
+  </dl>
+
+  <form class="queue-config" method="post" action="{{ url_for('queue_config_form') }}">
+    <label>待写总条数上限
+      <input type="number" name="max_pending" min="1" step="1" value="{{ queue.config.max_pending if queue.config else 20000 }}" required>
+    </label>
+    <label>ERROR 预留条数
+      <input type="number" name="error_reserved" min="0" step="1" value="{{ queue.config.error_reserved if queue.config else 2000 }}" required>
+    </label>
+    <label>排队超时(秒)
+      <input type="number" name="queue_timeout" min="0.1" step="0.5" value="{{ queue.config.queue_timeout if queue.config else 30 }}" required>
+    </label>
+    <label>确认超时(秒)
+      <input type="number" name="write_timeout" min="0.1" step="0.5" value="{{ queue.config.write_timeout if queue.config else 20 }}" required>
+    </label>
+    <label>限流(批/秒,0=关)
+      <input type="number" name="rate_per_sec" min="0" step="0.1" value="{{ queue.config.rate_per_sec if queue.config else 0 }}" required>
+    </label>
+    <label>突发批次数
+      <input type="number" name="rate_burst" min="1" step="1" value="{{ queue.config.rate_burst if queue.config else 1 }}" required>
+    </label>
+    <button class="primary" type="submit">更新队列配置</button>
+  </form>
+
+  <h3>最近退回 / 拒绝原因（表单与 API 共用）</h3>
+  <table class="files">
+    <thead><tr><th>时间(UTC)</th><th>来源</th><th>原因</th><th>条数</th><th>全ERROR</th><th>request_id</th><th>内容/说明</th></tr></thead>
+    <tbody id="q-returns-body">
+      {% for ev in (queue.recent_returns or [])|reverse %}
+      <tr>
+        <td class="mono small">{{ fmt_ts(ev.ts) }}</td>
+        <td>{{ ev.source }}</td>
+        <td><span class="badge phase-{{ 'failed' if ev.reason in ('queue_full','rate_limited','write_error') else 'paused' }}">{{ ev.reason_label or ev.reason|reason_label }}</span></td>
+        <td>{{ ev.size }}</td>
+        <td>{{ '是' if ev.all_error else '' }}</td>
+        <td class="mono small">{% for rid in ev.request_ids[:3] %}{{ rid }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% if ev.request_ids|length > 3 %}<br>…{% endif %}</td>
+        <td class="msg small">{{ ev.message or ev.detail or '' }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="muted">暂无退回 / 拒绝记录</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="actions" style="margin-top:10px">
+    <form method="post" action="{{ url_for('queue_returns_clear_form') }}">
+      <button type="submit">清空退回记录</button>
+    </form>
+    <span class="muted small">页面每 1.5 秒自动刷新队列计数与退回表；无 JS 时可用浏览器刷新。</span>
+  </div>
+</section>
+
 <section class="panel">
   <div class="panel-head">
     <h2>日志查询</h2>
@@ -163,16 +244,88 @@
     <input name="message" placeholder="日志内容" required>
     <button type="submit">追加</button>
   </form>
+  <p class="muted small">与 <span class="mono">POST /api/logs</span> 共用队列：表单提交即一个批次；全 ERROR 且不超过预留条数的批次享有 ERROR 预留名额。若在开写前遇到排队超时或限流，整批退回并在上方「最近退回原因」和失败页提示，名额立即释放，请用相同 request_id 重试。</p>
 </section>
 
 <section class="panel">
   <div class="panel-head"><h2>接口</h2></div>
-  <pre>POST /api/logs   {"records":[{"request_id":"r-1","level":"INFO","message":"..."}]}
+  <pre>POST /api/logs                     {"records":[{"request_id":"r-1","level":"INFO","message":"..."}]}
 GET  /api/logs?q=&level=&limit=&offset=&request_id=
 GET  /api/stats
-POST /api/slim   {"auto_vacuum":"INCREMENTAL","pause_before_swap":false,"resume":true}
+GET  /api/queue                    待写条数/批次、ERROR 预留、计数、最近退回原因
+POST /api/queue/config             {"max_pending":1000,"error_reserved":100,"queue_timeout":30,"write_timeout":20,"rate_per_sec":0}
+POST /api/queue/returns/clear
+POST /api/slim                     {"auto_vacuum":"INCREMENTAL","pause_before_swap":false,"resume":true}
 POST /api/slim/pause | /api/slim/continue
-GET  /api/slim</pre>
-  <p class="muted">写入以 request_id 去重，确认（HTTP 2xx）即表示已 COMMIT；超时/断连后可用同一 request_id 重发。</p>
+POST /api/wal/checkpoint
+GET  /healthz</pre>
+  <p class="muted">写入以 request_id 去重，确认（HTTP 2xx）即表示整批已 COMMIT；开写前被退回返回 503 且带 <span class="mono">reason</span>（queue_full / queue_timeout / rate_limited），批次不会执行；开写后超时返回「结果未知」，断连/超时后可用同一 request_id 重发。</p>
 </section>
+
+<script>
+(function () {
+  var body = document.getElementById('q-returns-body');
+  if (!body) return;
+  function fmtTime(ts) {
+    if (!ts) return '-';
+    return new Date(ts * 1000).toISOString().substr(11, 8);
+  }
+  function esc(s) {
+    var d = document.createElement('div');
+    d.textContent = (s === null || s === undefined) ? '' : String(s);
+    return d.innerHTML;
+  }
+  var reasonClass = {queue_full: 'phase-failed', rate_limited: 'phase-failed', write_error: 'phase-failed', queue_timeout: 'phase-paused', write_unknown: 'phase-paused'};
+  function reasonBadge(ev) {
+    var label = ev.reason_label || ev.reason;
+    return '<span class="badge ' + (reasonClass[ev.reason] || '') + '">' + esc(label) + '</span>';
+  }
+  function renderReturns(events) {
+    if (!events || !events.length) {
+      body.innerHTML = '<tr><td colspan="7" class="muted">暂无退回 / 拒绝记录</td></tr>';
+      return;
+    }
+    body.innerHTML = events.slice().reverse().map(function (ev) {
+      var rids = (ev.request_ids || []).slice(0, 3).map(esc).join('<br>');
+      if ((ev.request_ids || []).length > 3) rids += '<br>…';
+      return '<tr><td class="mono small">' + fmtTime(ev.ts) + '</td>'
+        + '<td>' + esc(ev.source) + '</td>'
+        + '<td>' + reasonBadge(ev) + '</td>'
+        + '<td>' + ev.size + '</td>'
+        + '<td>' + (ev.all_error ? '是' : '') + '</td>'
+        + '<td class="mono small">' + rids + '</td>'
+        + '<td class="msg small">' + esc(ev.message || ev.detail || '') + '</td></tr>';
+    }).join('');
+  }
+  function setText(id, v) { var el = document.getElementById(id); if (el) el.textContent = v; }
+  function poll() {
+    fetch('{{ url_for("api_queue") }}', {headers: {'Accept': 'application/json'}, cache: 'no-store'})
+      .then(function (r) { return r.json(); })
+      .then(function (q) {
+        setText('q-pending-entries', q.pending_entries);
+        setText('q-pending-batches', q.pending_batches);
+        setText('q-error-entries', q.error_pending_entries);
+        setText('q-error-batches', q.error_pending_batches);
+        setText('q-writing', q.writing_entries);
+        setText('q-writing-batches', q.writing_batches);
+        setText('q-c-timeout', q.counts.returned_timeout);
+        setText('q-c-rate', q.counts.returned_rate);
+        setText('q-c-full', q.counts.queue_full);
+        setText('q-c-unknown', q.counts.write_unknown);
+        setText('q-c-ok', q.counts.succeeded_batches);
+        var pct = q.max_pending ? Math.min(100, 100 * q.pending_entries / q.max_pending) : 0;
+        var bar = document.getElementById('q-bar-fill');
+        if (bar) bar.style.width = pct + '%';
+        var badge = document.getElementById('q-paused-badge');
+        if (badge) {
+          badge.textContent = q.paused ? '写入暂停中（批次排队）' : '写入队列运行中';
+          badge.className = 'badge ' + (q.paused ? 'phase-paused' : 'phase-done');
+        }
+        renderReturns(q.recent_returns || []);
+      })
+      .catch(function () { /* keep last rendered state */ });
+  }
+  setInterval(poll, 1500);
+})();
+</script>
 {% endblock %}

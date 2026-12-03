@@ -1,0 +1,25 @@
+# Demo overlay for the ERROR-reservation / queue-return walkthrough.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build
+#   open http://localhost:8080
+#
+# This shrinks the queue caps so the full-queue / ERROR-reservation behaviour
+# is reachable with a few clicks/calls, and stretches the real write-pause
+# window inside the slim catch-up phase to 6s so queue-timeout and rate-limit
+# returns can be observed on the ops page.  The page's queue config form and
+# POST /api/queue/config can still change every value at runtime.
+#
+# The scripted end-to-end walkthrough (also runnable inside the container):
+#   docker compose exec logops python scripts/demo_queue.py --base-url http://127.0.0.1:8080
+services:
+  logops:
+    environment:
+      LOGOPS_QUEUE_MAX_PENDING: "10"
+      LOGOPS_QUEUE_ERROR_RESERVED: "3"
+      LOGOPS_QUEUE_TIMEOUT: "4"
+      LOGOPS_WRITE_TIMEOUT: "2"
+      LOGOPS_WRITE_RATE_PER_SEC: "0"
+      LOGOPS_WRITE_RATE_BURST: "1"
+      LOGOPS_CATCHUP_HOLD_SECONDS: "6"
+      LOGOPS_WRITE_DELAY_MS: "0"

@@ -12,8 +12,11 @@
   <span class="muted mono">SQLite / WAL · 单实例</span>
 </header>
 <main>
-{% with messages = get_flashed_messages() %}
-  {% for m in messages %}<div class="banner ok">{{ m }}</div>{% endfor %}
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, m in messages %}
+    {% set cls = 'ok' if category in ('ok', 'message') else ('error' if category == 'error' else ('warn' if category == 'warn' else 'info')) %}
+    <div class="banner {{ cls }}">{{ m }}</div>
+  {% endfor %}
 {% endwith %}
 {% block content %}{% endblock %}
 </main>

@@ -22,12 +22,13 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import queue
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Iterable
+
+from .queue import BatchQueue, QueueConfig, TokenBucket
 
 
 SCHEMA = """
@@ -145,34 +146,25 @@ def _insert_many(conn: sqlite3.Connection, records: list[LogRecord]) -> list[Wri
     return out
 
 
-class _Future:
-    """Small Future used by the writer queue."""
-
-    def __init__(self) -> None:
-        self._event = threading.Event()
-        self._result: Any = None
-        self._exc: BaseException | None = None
-
-    def set_result(self, value: Any) -> None:
-        self._result = value
-        self._event.set()
-
-    def set_exception(self, exc: BaseException) -> None:
-        self._exc = exc
-        self._event.set()
-
-    def result(self, timeout: float | None = None) -> Any:
-        if not self._event.wait(timeout):
-            raise TimeoutError("write acknowledgement timed out")
-        if self._exc is not None:
-            raise self._exc
-        return self._result
-
-
 class LogStore:
-    """Owns the active database file and serialises all writes."""
+    """Owns the active database file and serialises all writes.
 
-    def __init__(self, data_dir: str, state_path: str | None = None, *, data_file: str = "logs.db"):
+    All append batches go through a :class:`~logops.queue.BatchQueue` (FIFO,
+    capacity + ERROR reservation, pre-write timeout/rate returns).  The queue's
+    single worker thread is the writer thread and owns ``_writer_conn``; the
+    slim cutover parks that worker with a pause barrier and swaps the
+    connection while it is parked.
+    """
+
+    def __init__(
+        self,
+        data_dir: str,
+        state_path: str | None = None,
+        *,
+        data_file: str = "logs.db",
+        queue_config: QueueConfig | None = None,
+        rate_limiter: TokenBucket | None = None,
+    ):
         self.data_dir = os.path.abspath(data_dir)
         os.makedirs(self.data_dir, exist_ok=True)
         self.data_file = data_file
@@ -181,16 +173,17 @@ class LogStore:
 
         self._state_lock = threading.RLock()
         self._writer_conn: sqlite3.Connection | None = None
-        self._writer_thread: threading.Thread | None = None
-        self._jobs: queue.Queue = queue.Queue()
         self._started = False
         self._stopping = False
         self._last_error: str | None = None
 
-        # writer suspension (used by cutover)
-        self._resume_ev = threading.Event()
-        self._resume_ev.set()
-        self._suspended = False
+        # Batch write pipeline (admission policy, FIFO worker, pause barrier).
+        self._queue_config = queue_config or QueueConfig.from_env()
+        self._queue = BatchQueue(
+            write=self._write_batch_on_worker,
+            config=self._queue_config,
+            limiter=rate_limiter,
+        )
 
         # reader/exclusive gate
         self._gate = threading.Condition()
@@ -259,6 +252,24 @@ class LogStore:
         self._write_state()
 
     # ------------------------------------------------------------- lifecycle
+    @property
+    def queue(self) -> BatchQueue:
+        """The shared admission/FIFO batch queue used by form and API."""
+        return self._queue
+
+    def _write_batch_on_worker(self, records: list[LogRecord]) -> list[WriteResult]:
+        """Synchronous batch write invoked on the BatchQueue writer thread."""
+        conn = self._writer_conn
+        if conn is None:
+            raise DbError("writer connection is closed")
+        try:
+            results = _insert_many(conn, records)
+        except BaseException as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            raise
+        self._last_error = None
+        return results
+
     def start(self) -> None:
         with self._state_lock:
             if self._started:
@@ -267,82 +278,43 @@ class LogStore:
             _ensure_schema(self._writer_conn)
             self._started = True
             self._stopping = False
-            self._writer_thread = threading.Thread(target=self._write_loop, name="logops-writer", daemon=True)
-            self._writer_thread.start()
+            self._queue.start()
 
     def stop(self) -> None:
         with self._state_lock:
             if not self._started:
                 return
             self._stopping = True
-            self._resume_ev.set()
-            self._jobs.put(("stop", None, None))
-            thread = self._writer_thread
-        if thread:
-            thread.join(timeout=30)
+        # Stop the worker first (it releases a parked pause barrier itself).
+        self._queue.stop(timeout=30)
         with self._state_lock:
             if self._writer_conn:
                 with contextlib.suppress(sqlite3.Error):
                     self._writer_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                     self._writer_conn.close()
             self._writer_conn = None
-            self._writer_thread = None
             self._started = False
 
-    def _write_loop(self) -> None:
-        while True:
-            kind, payload, fut = self._jobs.get()
-            if kind == "stop":
-                break
-            try:
-                if kind == "suspend":
-                    self._suspended = True
-                    if fut:
-                        fut.set_result(True)
-                    # clear() happens here, on the writer thread, so a resume
-                    # issued before we arrive is not lost (it stays set).
-                    self._resume_ev.wait()
-                    self._resume_ev.clear()
-                    self._suspended = False
-                    continue
-                if kind == "append":
-                    if self._writer_conn is None:
-                        raise DbError("writer connection is closed")
-                    fut.set_result(_insert_many(self._writer_conn, payload))
-                elif kind == "checkpoint":
-                    if self._writer_conn is None:
-                        raise DbError("writer connection is closed")
-                    # PASSIVE never blocks on readers; TRUNCATE then shrinks the
-                    # WAL file when nothing is reading it.
-                    passive = self._writer_conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                    trunc = self._writer_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    fut.set_result({"passive": tuple(passive), "truncate": tuple(trunc)})
-                elif kind == "call":
-                    fut.set_result(payload(self))
-                else:  # pragma: no cover
-                    raise DbError(f"unknown writer job {kind!r}")
-                self._last_error = None
-            except BaseException as exc:  # noqa: BLE001 - reported to caller
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                if fut:
-                    fut.set_exception(exc)
-
-    def _submit(self, kind: str, payload: Any, timeout: float) -> Any:
-        with self._state_lock:
-            if not self._started or self._stopping:
-                raise DbError("writer is not running")
-            fut = _Future()
-            # Jobs are FIFO.  A ``suspend`` job parked ahead of this append makes
-            # the append wait here until writes are resumed, instead of failing.
-            self._jobs.put((kind, payload, fut))
-        return fut.result(timeout)
-
     # ---------------------------------------------------------------- writes
-    def append(self, records: Iterable[LogRecord], *, timeout: float = 20.0) -> list[WriteResult]:
+    def append(
+        self,
+        records: Iterable[LogRecord],
+        *,
+        timeout: float | None = None,
+        source: str = "api",
+    ) -> list[WriteResult]:
+        """Submit one batch to the shared queue and wait for its commit.
+
+        ``timeout``, when given, caps the caller's total wait; the queue's
+        own ``queue_timeout`` / ``write_timeout`` config governs the normal
+        pre-write return and post-start unknown-outcome classification.
+        """
         records = list(records)
         if not records:
             return []
-        return self._submit("append", records, timeout)
+        if not self._started or self._stopping:
+            raise DbError("writer is not running")
+        return self._queue.submit(records, source=source, wait_timeout=timeout)
 
     def pick_request_id(self, request_id: str | None) -> str:
         return request_id or f"auto-{time.time_ns()}"
@@ -440,23 +412,24 @@ class LogStore:
         except sqlite3.Error as exc:  # keep the dashboard alive
             out["read_error"] = f"{type(exc).__name__}: {exc}"
         out["last_error"] = self._last_error
+        out["queue"] = self._queue.stats()
         out["files"] = file_usage(path)
         out["state"] = self._read_state_file()
         return out
 
     # ---------------------------------------------------- cutover primitives
     def suspend_writes(self, timeout: float = 30.0) -> None:
-        """Block the writer thread after all already-queued writes are committed."""
-        with self._state_lock:
-            if not self._started:
-                raise DbError("writer is not running")
-            self._resume_ev.clear()
-            fut = _Future()
-            self._jobs.put(("suspend", None, fut))
-        fut.result(timeout)
+        """Park the queue worker after all already-queued batches are committed.
+
+        Batches submitted while parked stay in the shared queue (subject to
+        capacity and queue timeout); returned batches are skipped on resume.
+        """
+        if not self._started:
+            raise DbError("writer is not running")
+        self._queue.pause(timeout=timeout)
 
     def resume_writes(self) -> None:
-        self._resume_ev.set()
+        self._queue.resume()
 
     def release_after_failed_maintenance(self) -> None:
         """Make the store usable again after a cutover failed half way."""
@@ -467,10 +440,23 @@ class LogStore:
     def checkpoint_wal(self, *, timeout: float = 30.0) -> dict[str, Any]:
         """Fold committed frames back into the main file so the WAL can shrink.
 
-        Runs on the writer thread so it never races an in-flight commit.  This is
-        the "WAL is bigger than the DB" fix that does not require a full rebuild.
+        Runs as a control job on the queue's writer thread so it never races an
+        in-flight commit.  This is the "WAL is bigger than the DB" fix that does
+        not require a full rebuild.
         """
-        return self._submit("checkpoint", None, timeout)
+
+        def _checkpoint() -> dict[str, Any]:
+            conn = self._writer_conn
+            if conn is None:
+                raise DbError("writer connection is closed")
+            # PASSIVE never blocks on readers; TRUNCATE then shrinks the WAL
+            # file when nothing is reading it.
+            passive = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            trunc = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            self._last_error = None
+            return {"passive": tuple(passive), "truncate": tuple(trunc)}
+
+        return self._queue.run_control(_checkpoint, timeout=timeout)
 
     def _enter_exclusive(self, timeout: float = 15.0) -> None:
         deadline = time.monotonic() + timeout
