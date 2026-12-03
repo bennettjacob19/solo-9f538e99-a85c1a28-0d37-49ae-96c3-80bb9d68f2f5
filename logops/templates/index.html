@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% block content %}
+{% set active = stats.files %}
+<section class="cards">
+  <div class="card">
+    <div class="label">生效库</div>
+    <div class="value mono">{{ stats.state.active_db if stats.state and stats.state.active_db else 'logs.db' }}</div>
+    <div class="sub">行数 {{ stats.count }} · 最大 id {{ stats.max_id }}</div>
+  </div>
+  <div class="card">
+    <div class="label">主库文件</div>
+    <div class="value">{{ human(active.main) }}</div>
+    <div class="sub">{{ stats.page_count }} 页 × {{ stats.page_size }} B · 空闲页 {{ stats.freelist_count }}</div>
+  </div>
+  <div class="card">
+    <div class="label">WAL / SHM</div>
+    <div class="value">{{ human(active.wal) }} <span class="muted">/ {{ human(active.shm) }}</span></div>
+    <div class="sub">journal_mode={{ stats.journal_mode }} · auto_vacuum={{ stats.auto_vacuum }}</div>
+  </div>
+  <div class="card">
+    <div class="label">临时文件</div>
+    <div class="value">{{ human(active.temp) }}</div>
+    <div class="sub">备库构建中 {{ human(active.other) }}</div>
+  </div>
+  <div class="card strong">
+    <div class="label">数据库总占用</div>
+    <div class="value">{{ human(active.total) }}</div>
+    <div class="sub">
+      {% if stats.freelist_count and stats.page_size %}
+        空闲页占 {{ (stats.freelist_count * stats.page_size)|pct(active.main) }}
+      {% else %}无空闲页{% endif %}
+    </div>
+  </div>
+</section>
+
+{% if stats.read_error %}
+  <div class="banner error">读取状态出错：{{ stats.read_error }}</div>
+{% endif %}
+{% if stats.last_error %}
+  <div class="banner warn">最近一次写入错误：{{ stats.last_error }}</div>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>瘦身（压缩并释放空闲页）</h2>
+    <span class="badge phase-{{ status.phase }}">{{ status.phase }}</span>
+  </div>
+  {% if status.resume_hint %}
+    <div class="banner {{ 'warn' if status.resumable else 'info' }}">{{ status.resume_hint }}</div>
+  {% endif %}
+  {% if status.error %}
+    <div class="banner error">错误：{{ status.error }}</div>
+  {% endif %}
+  {% if status.result %}
+    <div class="banner ok">
+      上次瘦身完成：释放约 {{ human(status.result.freed_bytes) }}，现有 {{ status.result.rows }} 行（{{ status.result.mode }}）。
+    </div>
+  {% endif %}
+  {% if status.next_file.exists %}
+    <div class="banner info">待用新库文件：{{ human(status.next_file.main) }}（换库后才会生效）</div>
+  {% endif %}
+
+  <div class="actions">
+    <form method="post" action="{{ url_for('slim_start') }}">
+      <label>auto_vacuum
+        <select name="auto_vacuum">
+          <option value="INCREMENTAL">INCREMENTAL（推荐，后续可增量回收）</option>
+          <option value="FULL">FULL</option>
+          <option value="NONE">NONE</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" name="pause_before_swap" value="1"> 换库前暂停</label>
+      <button class="primary" type="submit" {% if status.busy %}disabled{% endif %}>
+        {% if status.phase == 'verify' and status.finish_only %}完成收尾校验
+        {% elif status.resumable and status.next_file.exists %}继续 / 重试瘦身
+        {% else %}开始瘦身{% endif %}
+      </button>
+    </form>
+    <form method="post" action="{{ url_for('slim_pause') }}">
+      <button type="submit" {% if not status.busy or status.phase == 'paused' %}disabled{% endif %}>暂停</button>
+    </form>
+    <form method="post" action="{{ url_for('slim_continue') }}">
+      <button type="submit" {% if status.phase != 'paused' %}disabled{% endif %}>继续</button>
+    </form>
+    <form method="post" action="{{ url_for('wal_checkpoint') }}">
+      <button type="submit" {% if status.busy %}disabled{% endif %}>仅合并 WAL</button>
+    </form>
+  </div>
+  <p class="muted small">「仅合并 WAL」不重建库，只把 WAL 折回主库并尽量截断 WAL 文件；不会释放主库空闲页。</p>
+
+  <dl class="metrics">
+    <div><dt>阶段</dt><dd>{{ status.phase }}{% if status.busy %}（运行中）{% endif %}</dd></div>
+    <div><dt>快照行数/标记 id</dt><dd>{{ status.snapshot_count or 0 }} / {{ status.snapshot_max_id or 0 }}</dd></div>
+    <div><dt>补齐行数</dt><dd>{{ status.copied_rows or 0 }}</dd></div>
+    <div><dt>写入暂停</dt><dd>{{ status.paused_ms or 0 }} ms</dd></div>
+    <div><dt>暂停等待</dt><dd>{{ '%.2f'|format(status.pause_seconds or 0) }} s</dd></div>
+    <div><dt>上次释放</dt><dd>{{ human(status.freed_bytes or 0) }}</dd></div>
+    <div><dt>校验行数</dt><dd>{{ status.verified_rows if status.verified_rows is not none else '-' }}</dd></div>
+    <div><dt>结果空闲页</dt><dd>{{ status.verified_freelist if status.verified_freelist is not none else '-' }}</dd></div>
+  </dl>
+
+  <table class="files">
+    <thead><tr><th>文件</th><th>字节</th><th>说明</th></tr></thead>
+    <tbody>
+      {% for name, size in active.files.items() %}
+        <tr><td class="mono">{{ name }}</td><td>{{ size|bytes_of }}</td><td>{{ 'WAL 日志' if name.endswith('-wal') else '共享内存' if name.endswith('-shm') else '回滚日志' if name.endswith('-journal') else '主库' }}</td></tr>
+      {% endfor %}
+      {% for name, size in status.next_file.files.items() if status.next_file.exists %}
+        <tr class="muted"><td class="mono">{{ name }}</td><td>{{ size|bytes_of }}</td><td>待换入的新库</td></tr>
+      {% endfor %}
+      {% if not active.files %}
+        <tr><td colspan="3" class="muted">无文件</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>日志查询</h2>
+    <span class="muted">共 {{ total }} 条</span>
+  </div>
+  <form class="filters" method="get" action="{{ url_for('index') }}">
+    <input type="search" name="q" value="{{ q }}" placeholder="搜索 message / request_id / source">
+    <select name="level">
+      <option value="">全部级别</option>
+      {% for lv in levels %}<option value="{{ lv }}" {% if lv == level %}selected{% endif %}>{{ lv }}</option>{% endfor %}
+    </select>
+    <button type="submit">查询</button>
+  </form>
+  <table class="logs">
+    <thead><tr><th>id</th><th>时间(UTC)</th><th>级别</th><th>来源</th><th>request_id</th><th>内容</th></tr></thead>
+    <tbody>
+      {% for row in rows %}
+        <tr>
+          <td>{{ row.id }}</td>
+          <td class="mono">{{ fmt_ts(row.ts) }}</td>
+          <td><span class="lvl lvl-{{ row.level }}">{{ row.level }}</span></td>
+          <td>{{ row.source }}</td>
+          <td class="mono small">{{ row.request_id }}</td>
+          <td class="msg">{{ row.message }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6" class="muted">没有匹配的日志</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if pages > 1 %}
+    <nav class="pager">
+      {% if page > 1 %}<a href="?{{ {'q': q, 'level': level, 'page': page-1}|urlencode }}">上一页</a>{% endif %}
+      <span>第 {{ page }} / {{ pages }} 页</span>
+      {% if page < pages %}<a href="?{{ {'q': q, 'level': level, 'page': page+1}|urlencode }}">下一页</a>{% endif %}
+    </nav>
+  {% endif %}
+
+  <h3>追加日志</h3>
+  <form class="append" method="post" action="{{ url_for('append_log') }}">
+    <input name="request_id" placeholder="request_id（留空自动生成；用于去重）">
+    <select name="level">
+      {% for lv in levels %}<option value="{{ lv }}" {% if lv == 'INFO' %}selected{% endif %}>{{ lv }}</option>{% endfor %}
+    </select>
+    <input name="source" placeholder="来源" value="web">
+    <input name="message" placeholder="日志内容" required>
+    <button type="submit">追加</button>
+  </form>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>接口</h2></div>
+  <pre>POST /api/logs   {"records":[{"request_id":"r-1","level":"INFO","message":"..."}]}
+GET  /api/logs?q=&level=&limit=&offset=&request_id=
+GET  /api/stats
+POST /api/slim   {"auto_vacuum":"INCREMENTAL","pause_before_swap":false,"resume":true}
+POST /api/slim/pause | /api/slim/continue
+GET  /api/slim</pre>
+  <p class="muted">写入以 request_id 去重，确认（HTTP 2xx）即表示已 COMMIT；超时/断连后可用同一 request_id 重发。</p>
+</section>
+{% endblock %}

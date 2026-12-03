@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>操作未生效</h2>
+<div class="banner error">{{ error }}</div>
+<p><a href="{{ url_for('index') }}">返回运维页</a></p>
+{% endblock %}

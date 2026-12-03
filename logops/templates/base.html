@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>日志运维 · logops</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="top">
+  <h1>日志归档运维</h1>
+  <span class="muted mono">SQLite / WAL · 单实例</span>
+</header>
+<main>
+{% with messages = get_flashed_messages() %}
+  {% for m in messages %}<div class="banner ok">{{ m }}</div>{% endfor %}
+{% endwith %}
+{% block content %}{% endblock %}
+</main>
+<footer class="muted small">logops · 换库前后查询与追加均可用</footer>
+</body>
+</html>

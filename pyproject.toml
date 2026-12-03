@@ -1,0 +1,12 @@
+[project]
+name = "logops"
+version = "0.1.0"
+description = "Single-instance SQLite log archive operations page with online slimming"
+requires-python = ">=3.11"
+dependencies = ["flask>=3.0", "waitress>=3.0"]
+
+[project.scripts]
+logops = "logops.web:main"
+
+[tool.setuptools.packages.find]
+include = ["logops*"]

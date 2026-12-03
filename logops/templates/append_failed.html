@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="banner error">写入未确认：{{ error }}</div>
+<p>这条日志可能已提交，也可能没有。请用同一个 <span class="mono">request_id</span> 重发，服务端会去重：</p>
+<pre>{"records":[{"request_id":"{{ record.request_id }}","level":"{{ record.level }}","message":"{{ record.message }}"}]}</pre>
+<p><a href="{{ url_for('index') }}">返回</a></p>
+{% endblock %}
